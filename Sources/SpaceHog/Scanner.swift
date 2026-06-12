@@ -5,6 +5,9 @@ final class ProgressCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
     private var path = ""
+    /// Directories the scan could not read (permissions or I/O). Their contents
+    /// are counted as zero, so a nonzero value means the total is a lower bound.
+    private var unreadable = 0
 
     func record(_ currentPath: String?) {
         lock.lock()
@@ -13,17 +16,24 @@ final class ProgressCounter: @unchecked Sendable {
         lock.unlock()
     }
 
+    func recordUnreadable() {
+        lock.lock()
+        unreadable += 1
+        lock.unlock()
+    }
+
     func reset() {
         lock.lock()
         count = 0
         path = ""
+        unreadable = 0
         lock.unlock()
     }
 
-    func snapshot() -> (count: Int, path: String) {
+    func snapshot() -> (count: Int, path: String, unreadable: Int) {
         lock.lock()
         defer { lock.unlock() }
-        return (count, path)
+        return (count, path, unreadable)
     }
 }
 
@@ -34,12 +44,14 @@ enum Scanner {
     ]
     private static let resourceKeyArray = Array(resourceKeys)
 
-    /// Paths that would double-count when starting from the volume root:
-    /// /System/Volumes/Data is a firmlink to the whole data volume, and
-    /// /.nofollow, /.resolve, and /.vol are synthetic kernel directories that
-    /// mirror the entire filesystem under an alternate path prefix.
+    /// Paths that would double-count or add noise when starting from the volume
+    /// root. /System/Volumes holds the firmlinked Data volume plus several small
+    /// system sub-volumes (Preboot, VM, Update, Recovery) that are not part of
+    /// the data volume's usage and are mostly root-only, so the whole directory
+    /// is skipped. /.nofollow, /.resolve, and /.vol are synthetic kernel
+    /// directories that mirror the entire filesystem under an alternate prefix.
     private static let skippedPaths: Set<String> = [
-        "/System/Volumes/Data",
+        "/System/Volumes",
         "/Volumes",
         "/dev",
         "/.nofollow",
@@ -62,7 +74,10 @@ enum Scanner {
     static func scanNode(at url: URL, depth: Int, counter: ProgressCounter) async -> FileNode? {
         guard !Task.isCancelled else { return nil }
         guard !isSkipped(url) else { return nil }
-        guard let values = try? url.resourceValues(forKeys: resourceKeys) else { return nil }
+        guard let values = try? url.resourceValues(forKeys: resourceKeys) else {
+            counter.recordUnreadable()
+            return nil
+        }
         if values.isSymbolicLink == true { return nil }
 
         guard values.isDirectory == true else {
@@ -73,8 +88,15 @@ enum Scanner {
 
         counter.record(url.path)
         let node = FileNode(url: url, isDirectory: true)
-        let contents = (try? FileManager.default.contentsOfDirectory(
-            at: url, includingPropertiesForKeys: resourceKeyArray, options: [])) ?? []
+        let contents: [URL]
+        do {
+            contents = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: resourceKeyArray, options: [])
+        } catch {
+            // Unreadable directory: its size will read as zero, so flag it.
+            counter.recordUnreadable()
+            contents = []
+        }
 
         if depth < 2 {
             await withTaskGroup(of: FileNode?.self) { group in
@@ -99,7 +121,10 @@ enum Scanner {
     private static func scanNodeSync(at url: URL, counter: ProgressCounter) -> FileNode? {
         guard !Task.isCancelled else { return nil }
         guard !isSkipped(url) else { return nil }
-        guard let values = try? url.resourceValues(forKeys: resourceKeys) else { return nil }
+        guard let values = try? url.resourceValues(forKeys: resourceKeys) else {
+            counter.recordUnreadable()
+            return nil
+        }
         if values.isSymbolicLink == true { return nil }
 
         guard values.isDirectory == true else {
@@ -110,8 +135,14 @@ enum Scanner {
 
         counter.record(url.path)
         let node = FileNode(url: url, isDirectory: true)
-        let contents = (try? FileManager.default.contentsOfDirectory(
-            at: url, includingPropertiesForKeys: resourceKeyArray, options: [])) ?? []
+        let contents: [URL]
+        do {
+            contents = try FileManager.default.contentsOfDirectory(
+                at: url, includingPropertiesForKeys: resourceKeyArray, options: [])
+        } catch {
+            counter.recordUnreadable()
+            contents = []
+        }
         for child in contents {
             if let result = scanNodeSync(at: child, counter: counter) {
                 node.add(result)

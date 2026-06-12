@@ -12,6 +12,14 @@ final class ScanModel: ObservableObject {
     @Published var rescanningNode: FileNode?
     @Published var scannedCount = 0
     @Published var currentPath = ""
+    /// Number of directories the scan could not read. When > 0 the reported
+    /// total is a lower bound (typically missing Full Disk Access).
+    @Published var unreadableCount = 0
+    /// Capacity/used/free for the volume the scan root lives on.
+    @Published var driveUsage: DriveUsage?
+    /// True when the scan root is a whole volume, so its total is comparable to
+    /// the drive's used figure.
+    @Published var scanRootIsVolume = false
     @Published var legend: [LegendEntry] = []
     /// Bumped after tree mutations (trash) to force List/treemap rebuilds,
     /// since FileNode is a plain class SwiftUI cannot diff.
@@ -49,7 +57,10 @@ final class ScanModel: ObservableObject {
         hoveredNode = nil
         legend = []
         isScanning = true
+        unreadableCount = 0
         counter.reset()
+        driveUsage = DriveUsage.forURL(url)
+        scanRootIsVolume = DriveUsage.isVolumeRoot(url)
         startProgressTimer()
 
         let counter = counter
@@ -68,7 +79,10 @@ final class ScanModel: ObservableObject {
         root = node
         zoomRoot = node
         self.legend = legend
-        scannedCount = counter.snapshot().count
+        let snapshot = counter.snapshot()
+        scannedCount = snapshot.count
+        unreadableCount = snapshot.unreadable
+        driveUsage = DriveUsage.forURL(url)
         if node == nil {
             lastError = "Could not read \(url.path). Check permissions (System Settings > Privacy & Security > Full Disk Access)."
         }
@@ -192,6 +206,7 @@ final class ScanModel: ObservableObject {
             Task { @MainActor in
                 self.scannedCount = snapshot.count
                 self.currentPath = snapshot.path
+                self.unreadableCount = snapshot.unreadable
             }
         }
     }
@@ -239,6 +254,75 @@ struct VolumeInfo: Identifiable {
         return volumes.sorted { a, b in
             if a.isStartupDisk != b.isStartupDisk { return a.isStartupDisk }
             return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+        }
+    }
+}
+
+/// Capacity figures for the volume a scanned path lives on, used to show real
+/// disk usage independent of (and as a sanity check against) the file walk.
+struct DriveUsage {
+    let name: String
+    let total: Int64
+    /// Free space as the OS reports it for "important usage" (what Finder shows),
+    /// which already accounts for purgeable space.
+    let free: Int64
+
+    var used: Int64 { max(0, total - free) }
+    var usedFraction: Double { total > 0 ? Double(used) / Double(total) : 0 }
+
+    static func forURL(_ url: URL) -> DriveUsage? {
+        let keys: Set<URLResourceKey> = [
+            .volumeNameKey, .volumeTotalCapacityKey,
+            .volumeAvailableCapacityForImportantUsageKey, .volumeAvailableCapacityKey,
+        ]
+        guard let values = try? url.resourceValues(forKeys: keys),
+              let total = values.volumeTotalCapacity else { return nil }
+        let free = values.volumeAvailableCapacityForImportantUsage
+            ?? Int64(values.volumeAvailableCapacity ?? 0)
+        return DriveUsage(
+            name: values.volumeName ?? url.lastPathComponent,
+            total: Int64(total),
+            free: free
+        )
+    }
+
+    /// True when the URL is the mount point of its volume (e.g. "/" or a
+    /// /Volumes/Disk root), so a full-tree scan is comparable to `used`.
+    static func isVolumeRoot(_ url: URL) -> Bool {
+        guard let volumeURL = try? url.resourceValues(forKeys: [.volumeURLKey]).volume
+        else { return false }
+        return volumeURL.standardizedFileURL == url.standardizedFileURL
+    }
+}
+
+/// Best-effort Full Disk Access detection. macOS exposes no API for this, so we
+/// probe a few TCC-protected locations; reading any of them means access is
+/// granted. These reads fail silently (no user prompt) when it is not.
+enum FullDiskAccess {
+    static var isGranted: Bool {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser
+        let probes = [
+            home.appendingPathComponent("Library/Safari"),
+            home.appendingPathComponent("Library/Mail"),
+            URL(fileURLWithPath: "/Library/Application Support/com.apple.TCC/TCC.db"),
+        ]
+        for url in probes {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: url.path, isDirectory: &isDir) else { continue }
+            if isDir.boolValue {
+                if (try? fm.contentsOfDirectory(atPath: url.path)) != nil { return true }
+            } else if let handle = try? FileHandle(forReadingFrom: url) {
+                try? handle.close()
+                return true
+            }
+        }
+        return false
+    }
+
+    static func openSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
         }
     }
 }

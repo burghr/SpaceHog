@@ -4,6 +4,7 @@ import SwiftUI
 struct ContentView: View {
     @StateObject private var model = ScanModel()
     @State private var volumes: [VolumeInfo] = []
+    @State private var hasFullDiskAccess = true
 
     var body: some View {
         ZStack {
@@ -99,6 +100,9 @@ struct ContentView: View {
                 .font(.largeTitle.bold())
             Text("See what is eating your disk.")
                 .foregroundStyle(.secondary)
+            if !hasFullDiskAccess {
+                fullDiskAccessNotice
+            }
             VStack(spacing: 8) {
                 ForEach(volumes) { volume in
                     volumeButton(volume)
@@ -108,19 +112,44 @@ struct ContentView: View {
                     .padding(.top, 4)
             }
             .padding(.top, 8)
-            Text("Tip: scanning a whole disk or your home folder may trigger macOS privacy prompts.\nGrant access (or Full Disk Access) for complete results.")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .multilineTextAlignment(.center)
+            if hasFullDiskAccess {
+                Text("Tip: scanning a whole disk or your home folder may trigger macOS privacy prompts.")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+                    .multilineTextAlignment(.center)
+            }
         }
         .padding(40)
-        .onAppear { volumes = VolumeInfo.mounted() }
+        .onAppear {
+            volumes = VolumeInfo.mounted()
+            hasFullDiskAccess = FullDiskAccess.isGranted
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            hasFullDiskAccess = FullDiskAccess.isGranted
+        }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didMountNotification)) { _ in
             volumes = VolumeInfo.mounted()
         }
         .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didUnmountNotification)) { _ in
             volumes = VolumeInfo.mounted()
         }
+    }
+
+    private var fullDiskAccessNotice: some View {
+        VStack(spacing: 6) {
+            Label("Full Disk Access not granted", systemImage: "lock.shield")
+                .font(.callout.weight(.semibold))
+            Text("Without it SpaceHog only sees part of your disk — folders it can't read count as 0. Grant access, then come back and scan.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Grant Full Disk Access…") { FullDiskAccess.openSettings() }
+                .padding(.top, 2)
+        }
+        .padding(14)
+        .frame(width: 360)
+        .background(RoundedRectangle(cornerRadius: 10).fill(Color.primary.opacity(0.05)))
     }
 
     @ViewBuilder
@@ -201,14 +230,48 @@ struct ContentView: View {
     // MARK: - Sidebar
 
     private func sidebar(root: FileNode) -> some View {
-        List(selection: $model.selection) {
-            OutlineGroup(root.children, children: \.outlineChildren) { node in
-                row(node)
+        VStack(spacing: 0) {
+            if let usage = model.driveUsage {
+                DriveUsageBar(
+                    usage: usage,
+                    scanned: root.size,
+                    showScanned: model.scanRootIsVolume
+                )
+                Divider()
+            }
+            if model.unreadableCount > 0 {
+                unreadableBanner
+                Divider()
+            }
+            List(selection: $model.selection) {
+                OutlineGroup(root.children, children: \.outlineChildren) { node in
+                    row(node)
+                }
+            }
+            .listStyle(.inset)
+            // FileNode is a plain class; re-id the list after mutations so rows refresh.
+            .id(model.refreshTick)
+        }
+    }
+
+    private var unreadableBanner: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "info.circle.fill")
+                .foregroundStyle(.secondary)
+            Text("\(model.unreadableCount.formatted()) folders couldn't be read and count as 0 — root-owned system data that needs sudo, or files in use.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            if !hasFullDiskAccess {
+                Button("Open Settings") { FullDiskAccess.openSettings() }
+                    .buttonStyle(.link)
+                    .font(.caption)
             }
         }
-        .listStyle(.inset)
-        // FileNode is a plain class; re-id the list after mutations so rows refresh.
-        .id(model.refreshTick)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(Color.primary.opacity(0.04))
     }
 
     private func row(_ node: FileNode) -> some View {
@@ -289,6 +352,63 @@ struct ContentView: View {
                 .help(Format.bytes(entry.size))
             }
         }
+    }
+}
+
+/// Whole-drive usage bar shown above the folder list: total capacity as the
+/// track, used space filled, and (for full-volume scans) the portion the file
+/// walk actually accounted for, so any shortfall is visible at a glance.
+struct DriveUsageBar: View {
+    let usage: DriveUsage
+    let scanned: Int64
+    let showScanned: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack {
+                Text(usage.name)
+                    .fontWeight(.semibold)
+                Spacer()
+                Text("\(Int((usage.usedFraction * 100).rounded()))% used")
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+            }
+            .font(.callout)
+
+            GeometryReader { geometry in
+                let width = geometry.size.width
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(Color.primary.opacity(0.08))
+                    Capsule()
+                        .fill(Color.secondary.opacity(0.5))
+                        .frame(width: max(2, width * usage.usedFraction))
+                    if showScanned, usage.total > 0 {
+                        let scannedFrac = Double(min(scanned, usage.used)) / Double(usage.total)
+                        Capsule()
+                            .fill(Color.accentColor)
+                            .frame(width: max(2, width * scannedFrac))
+                    }
+                }
+            }
+            .frame(height: 9)
+
+            Text(caption)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    private var caption: String {
+        let base = "\(Format.bytes(usage.used)) used of \(Format.bytes(usage.total)) · \(Format.bytes(usage.free)) free"
+        guard showScanned else { return base }
+        let gap = usage.used - scanned
+        // Only call out a gap worth explaining (more than ~1 GB).
+        guard gap > 1_000_000_000 else { return base }
+        return base + "\nScan reached \(Format.bytes(scanned)); \(Format.bytes(gap)) not scanned (protected folders or other volumes)."
     }
 }
 
